@@ -1,0 +1,449 @@
+import { Buffer } from "node:buffer";
+import { createRequire } from "node:module";
+import { PNG } from "pngjs";
+import puppeteer, { type Browser } from "puppeteer";
+
+const VIEWPORT_WIDTH = 480;
+const VIEWPORT_HEIGHT = 1360;
+const GRID_COLUMNS = 3;
+const GRID_ROWS = 6;
+const GRID_SIZE = GRID_COLUMNS * GRID_ROWS;
+const DEFAULT_PORT = 3000;
+const HARDCOVER_GRAPHQL_ENDPOINT =
+  Bun.env.HARDCOVER_GRAPHQL_ENDPOINT ?? "https://api.hardcover.app/v1/graphql";
+const require = createRequire(import.meta.url);
+const RgbQuant = require("rgbquant") as RgbQuantConstructor;
+const DITHER_PALETTE = [
+  [255,255,255], // "#ffffff", 
+  [0,0,0],       // "#000000",
+  [117,33,20],   // "rgb(117, 33, 20)",
+  [238,183,65],  // "rgb(238, 183, 65)",
+];
+
+const READ_BOOKS_QUERY = /* GraphQL */ `
+  query ReadBooksByDate {
+    me {
+      user_books(
+        where: {
+          status_id: { _eq: 3 }
+        }
+        order_by: {
+          last_read_date: desc
+        }
+        limit: 25
+      ) {
+        id
+        rating
+        read_count
+        first_read_date
+        last_read_date
+
+        book {
+          id
+          title
+          slug
+          cached_contributors
+        }
+
+        edition {
+          id
+          title
+          image {
+            url
+          }
+        }
+
+        user_book_reads(
+          order_by: {
+            finished_at: desc
+          }
+        ) {
+          id
+          started_at
+          finished_at
+        }
+      }
+    }
+  }
+`;
+
+let browserPromise: Promise<Browser> | undefined;
+
+type HardcoverImage = {
+  url?: string | null;
+};
+
+type HardcoverBook = {
+  id: number;
+  title?: string | null;
+  slug?: string | null;
+};
+
+type HardcoverEdition = {
+  id: number;
+  title?: string | null;
+  image?: HardcoverImage | null;
+};
+
+type HardcoverUserBook = {
+  id: number;
+  last_read_date?: string | null;
+  book?: HardcoverBook | null;
+  edition?: HardcoverEdition | null;
+};
+
+type HardcoverResponse = {
+  data?: {
+    me?: Array<{
+      user_books?: HardcoverUserBook[];
+    }>;
+  };
+  errors?: Array<{
+    message: string;
+  }>;
+};
+
+type Cover = {
+  title: string;
+  imageUrl: string;
+  dataUrl: string;
+};
+
+type RgbQuantOptions = {
+  colors?: number;
+  dithKern?: string | null;
+  dithSerp?: boolean;
+  palette?: number[][];
+  reIndex?: boolean;
+  useCache?: boolean;
+};
+
+type RgbQuantInstance = {
+  reduce(
+    image: ImageDataLike | Uint8Array,
+    retType?: 1 | 2,
+    dithKern?: string,
+    dithSerp?: boolean,
+  ): Uint8Array | number[];
+};
+
+type RgbQuantConstructor = new (options?: RgbQuantOptions) => RgbQuantInstance;
+
+type ImageDataLike = {
+  data: Uint8Array;
+  width: number;
+  height: number;
+  [Symbol.toStringTag]: "ImageData";
+};
+
+Bun.serve({
+  port: Number(Bun.env.PORT ?? DEFAULT_PORT),
+  async fetch(request) {
+    const url = new URL(request.url);
+
+    if (request.method !== "GET") {
+      return new Response("Method not allowed", { status: 405 });
+    }
+
+    if (url.pathname === "/" || url.pathname === "/healthz") {
+      return new Response(url.pathname === "/healthz" ? "ok" : "e-bookshelf server\n", {
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+      });
+    }
+
+    if (url.pathname === "/recently-read.png") {
+      try {
+        const png = await generateRecentlyReadImage();
+
+        return new Response(new Uint8Array(png), {
+          headers: {
+            "Content-Type": "image/png",
+            "Cache-Control": "no-store",
+          },
+        });
+      } catch (error) {
+        console.error(error);
+        return new Response(toErrorMessage(error), {
+          status: 500,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
+    }
+
+    return new Response("Not found", { status: 404 });
+  },
+});
+
+console.log(
+  `e-bookshelf server listening on http://localhost:${Bun.env.PORT ?? DEFAULT_PORT}`,
+);
+
+async function generateRecentlyReadImage(): Promise<Buffer> {
+  const books = await fetchRecentlyReadBooks();
+  const covers = await fetchCoverImages(books);
+  const screenshot = await screenshotBookshelf(covers);
+
+  return ditherScreenshot(screenshot);
+}
+
+async function fetchRecentlyReadBooks(): Promise<HardcoverUserBook[]> {
+  const token = Bun.env.HARDCOVER_API_TOKEN;
+
+  if (!token) {
+    throw new Error("Missing HARDCOVER_API_TOKEN");
+  }
+
+  const response = await fetch(HARDCOVER_GRAPHQL_ENDPOINT, {
+    method: "POST",
+    headers: {
+      authorization: formatBearerToken(token),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      query: READ_BOOKS_QUERY,
+    }),
+    signal: AbortSignal.timeout(30_000),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Hardcover API returned ${response.status} ${response.statusText}`);
+  }
+
+  const result = (await response.json()) as HardcoverResponse;
+
+  if (result.errors?.length) {
+    throw new Error(
+      `Hardcover API error: ${result.errors.map((error) => error.message).join("; ")}`,
+    );
+  }
+
+  return result.data?.me?.flatMap((me) => me.user_books ?? []) ?? [];
+}
+
+async function fetchCoverImages(books: HardcoverUserBook[]): Promise<Cover[]> {
+  const coverCandidates = books
+    .map((book) => ({
+      title: book.edition?.title ?? book.book?.title ?? "Untitled",
+      imageUrl: book.edition?.image?.url ?? undefined,
+    }))
+    .filter((cover): cover is { title: string; imageUrl: string } =>
+      Boolean(cover.imageUrl),
+    );
+
+  const covers = await Promise.all(
+    coverCandidates.map(async (cover) => {
+      try {
+        const dataUrl = await fetchImageAsDataUrl(cover.imageUrl);
+        return {
+          ...cover,
+          dataUrl,
+        };
+      } catch (error) {
+        console.warn(`Skipping cover image ${cover.imageUrl}: ${toErrorMessage(error)}`);
+        return undefined;
+      }
+    }),
+  );
+
+  return covers.filter((cover): cover is Cover => Boolean(cover)).slice(0, GRID_SIZE);
+}
+
+async function fetchImageAsDataUrl(imageUrl: string): Promise<string> {
+  const response = await fetch(imageUrl, {
+    signal: AbortSignal.timeout(20_000),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Cover image returned ${response.status} ${response.statusText}`);
+  }
+
+  const contentType =
+    response.headers.get("Content-Type") ?? inferImageContentType(imageUrl);
+  const imageBuffer = Buffer.from(await response.arrayBuffer());
+
+  return `data:${contentType};base64,${imageBuffer.toString("base64")}`;
+}
+
+async function screenshotBookshelf(covers: Cover[]): Promise<Buffer> {
+  const browser = await getBrowser();
+  const page = await browser.newPage();
+
+  try {
+    await page.setViewport({
+      width: VIEWPORT_WIDTH,
+      height: VIEWPORT_HEIGHT,
+      deviceScaleFactor: 1,
+    });
+
+    await page.setContent(renderBookshelfHtml(covers), {
+      waitUntil: "load",
+    });
+
+    await page.evaluate(async () => {
+      await Promise.all(
+        Array.from(document.images, (image) =>
+          image.decode().catch(() => undefined),
+        ),
+      );
+    });
+
+    const screenshot = await page.screenshot({
+      type: "png",
+      clip: {
+        x: 0,
+        y: 0,
+        width: VIEWPORT_WIDTH,
+        height: VIEWPORT_HEIGHT,
+      },
+    });
+
+    return Buffer.from(screenshot);
+  } finally {
+    await page.close();
+  }
+}
+
+function ditherScreenshot(screenshot: Buffer): Buffer {
+  const png = PNG.sync.read(screenshot);
+  const quantizer = new RgbQuant({
+    colors: DITHER_PALETTE.length,
+    dithKern: "FloydSteinberg",
+    dithSerp: false,
+    palette: DITHER_PALETTE,
+    reIndex: false,
+    useCache: false,
+  });
+  const imageData = toImageDataLike(png);
+  const reduced = quantizer.reduce(imageData, 1, "FloydSteinberg", false);
+
+  png.data = Buffer.from(reduced);
+  return PNG.sync.write(png);
+}
+
+function toImageDataLike(png: PNG): ImageDataLike {
+  return {
+    data: new Uint8Array(png.data),
+    width: png.width,
+    height: png.height,
+    [Symbol.toStringTag]: "ImageData",
+  };
+}
+
+function renderBookshelfHtml(covers: Cover[]): string {
+  const cells = Array.from({ length: GRID_SIZE }, (_, index) => {
+    const cover = covers[index];
+
+    if (!cover) {
+      return '<div class="cell" aria-hidden="true"></div>';
+    }
+
+    return `
+      <div class="cell">
+        <img src="${cover.dataUrl}" alt="${escapeHtml(cover.title)}" />
+      </div>
+    `;
+  }).join("");
+
+  return `
+    <!doctype html>
+    <html lang="en">
+      <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=${VIEWPORT_WIDTH}, initial-scale=1" />
+        <style>
+          * {
+            box-sizing: border-box;
+          }
+
+          html,
+          body {
+            width: ${VIEWPORT_WIDTH}px;
+            height: ${VIEWPORT_HEIGHT}px;
+            margin: 0;
+            overflow: hidden;
+            background: #ffffff;
+          }
+
+          body {
+            display: grid;
+            grid-template-columns: repeat(${GRID_COLUMNS}, 1fr);
+            grid-template-rows: repeat(${GRID_ROWS}, 1fr);
+            padding: 24px 18px;
+          }
+
+          .cell {
+            min-width: 0;
+            min-height: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 12px 10px;
+          }
+
+          img {
+            display: block;
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            image-rendering: auto;
+          }
+        </style>
+      </head>
+      <body>${cells}</body>
+    </html>
+  `;
+}
+
+async function getBrowser(): Promise<Browser> {
+  browserPromise ??= puppeteer.launch({
+    executablePath: Bun.env.PUPPETEER_EXECUTABLE_PATH,
+    headless: true,
+    args: ["--no-sandbox", "--disable-setuid-sandbox"],
+  });
+
+  return browserPromise;
+}
+
+function formatBearerToken(token: string): string {
+  const trimmed = token.trim();
+  return trimmed.toLowerCase().startsWith("bearer ") ? trimmed : `Bearer ${trimmed}`;
+}
+
+function inferImageContentType(imageUrl: string): string {
+  const pathname = new URL(imageUrl).pathname.toLowerCase();
+
+  if (pathname.endsWith(".png")) {
+    return "image/png";
+  }
+
+  if (pathname.endsWith(".webp")) {
+    return "image/webp";
+  }
+
+  return "image/jpeg";
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function toErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function closeBrowser(): Promise<void> {
+  const browser = await browserPromise?.catch(() => undefined);
+  await browser?.close();
+}
+
+process.on("SIGINT", () => {
+  closeBrowser().finally(() => process.exit(0));
+});
+
+process.on("SIGTERM", () => {
+  closeBrowser().finally(() => process.exit(0));
+});
