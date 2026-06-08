@@ -8,6 +8,7 @@ const VIEWPORT_HEIGHT = 1360;
 const GRID_COLUMNS = 3;
 const GRID_ROWS = 6;
 const GRID_SIZE = GRID_COLUMNS * GRID_ROWS;
+const RAW_PIXELS_PER_BYTE = 4;
 const DEFAULT_PORT = 3000;
 const HARDCOVER_GRAPHQL_ENDPOINT =
   Bun.env.HARDCOVER_GRAPHQL_ENDPOINT ?? "https://api.hardcover.app/v1/graphql";
@@ -16,8 +17,8 @@ const RgbQuant = require("rgbquant") as RgbQuantConstructor;
 const DITHER_PALETTE = [
   [255,255,255], // "#ffffff", 
   [0,0,0],       // "#000000",
-  [117,33,20],   // "rgb(117, 33, 20)",
-  [238,183,65],  // "rgb(238, 183, 65)",
+  [117,33,20],   // "#752114",
+  [238,183,65],  // "#eeb741",
 ];
 
 const READ_BOOKS_QUERY = /* GraphQL */ `
@@ -85,9 +86,16 @@ type HardcoverEdition = {
   image?: HardcoverImage | null;
 };
 
+type HardcoverUserBookRead = {
+  id: number;
+  started_at?: string | null;
+  finished_at?: string | null;
+};
+
 type HardcoverUserBook = {
   id: number;
   last_read_date?: string | null;
+  user_book_reads?: HardcoverUserBookRead[];
   book?: HardcoverBook | null;
   edition?: HardcoverEdition | null;
 };
@@ -170,6 +178,32 @@ Bun.serve({
       }
     }
 
+    if (url.pathname === "/recently-read.raw") {
+      try {
+        const rawBitmap = await generateRecentlyReadRawBitmap();
+        const rawBitmapBody = new ArrayBuffer(rawBitmap.byteLength);
+        new Uint8Array(rawBitmapBody).set(rawBitmap);
+
+        return new Response(rawBitmapBody, {
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Cache-Control": "no-store",
+            "Content-Length": String(rawBitmap.byteLength),
+            "X-Image-Width": String(VIEWPORT_WIDTH),
+            "X-Image-Height": String(VIEWPORT_HEIGHT),
+            "X-Bits-Per-Pixel": "2",
+            "X-Pixels-Per-Byte": String(RAW_PIXELS_PER_BYTE),
+          },
+        });
+      } catch (error) {
+        console.error(error);
+        return new Response(toErrorMessage(error), {
+          status: 500,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
+    }
+
     return new Response("Not found", { status: 404 });
   },
 });
@@ -184,6 +218,15 @@ async function generateRecentlyReadImage(): Promise<Buffer> {
   const screenshot = await screenshotBookshelf(covers);
 
   return ditherScreenshot(screenshot);
+}
+
+async function generateRecentlyReadRawBitmap(): Promise<Uint8Array> {
+  const books = await fetchRecentlyReadBooks();
+  const covers = await fetchCoverImages(books);
+  const screenshot = await screenshotBookshelf(covers);
+  const dithered = ditherScreenshotData(screenshot);
+
+  return pack4ColorEinkBitmap(dithered);
 }
 
 async function fetchRecentlyReadBooks(): Promise<HardcoverUserBook[]> {
@@ -217,7 +260,36 @@ async function fetchRecentlyReadBooks(): Promise<HardcoverUserBook[]> {
     );
   }
 
-  return result.data?.me?.flatMap((me) => me.user_books ?? []) ?? [];
+  const books = result.data?.me?.flatMap((me) => me.user_books ?? []) ?? [];
+
+  return sortByMostRecentRead(books);
+}
+
+function sortByMostRecentRead(books: HardcoverUserBook[]): HardcoverUserBook[] {
+  return books
+    .map((book, index) => ({
+      book,
+      index,
+      mostRecentReadAt: mostRecentReadAt(book),
+    }))
+    .sort((left, right) => {
+      const readOrder = right.mostRecentReadAt - left.mostRecentReadAt;
+      return readOrder || left.index - right.index;
+    })
+    .map(({ book }) => book);
+}
+
+function mostRecentReadAt(book: HardcoverUserBook): number {
+  const readDates = [
+    book.last_read_date,
+    ...(book.user_book_reads ?? []).map((read) => read.finished_at),
+  ];
+  const timestamps = readDates.flatMap((date) => {
+    const timestamp = date ? Date.parse(date) : Number.NaN;
+    return Number.isNaN(timestamp) ? [] : [timestamp];
+  });
+
+  return timestamps.length ? Math.max(...timestamps) : Number.NEGATIVE_INFINITY;
 }
 
 async function fetchCoverImages(books: HardcoverUserBook[]): Promise<Cover[]> {
@@ -304,6 +376,10 @@ async function screenshotBookshelf(covers: Cover[]): Promise<Buffer> {
 }
 
 function ditherScreenshot(screenshot: Buffer): Buffer {
+  return PNG.sync.write(ditherScreenshotData(screenshot));
+}
+
+function ditherScreenshotData(screenshot: Buffer): PNG {
   const png = PNG.sync.read(screenshot);
   const quantizer = new RgbQuant({
     colors: DITHER_PALETTE.length,
@@ -317,7 +393,50 @@ function ditherScreenshot(screenshot: Buffer): Buffer {
   const reduced = quantizer.reduce(imageData, 1, "FloydSteinberg", false);
 
   png.data = Buffer.from(reduced);
-  return PNG.sync.write(png);
+  return png;
+}
+
+function pack4ColorEinkBitmap(png: PNG): Uint8Array {
+  const totalPixels = png.width * png.height;
+  const outputBytes = new Uint8Array(Math.ceil(totalPixels / RAW_PIXELS_PER_BYTE));
+
+  for (let pixelIndex = 0; pixelIndex < totalPixels; pixelIndex += RAW_PIXELS_PER_BYTE) {
+    let packedByte = 0;
+
+    for (let pixelOffset = 0; pixelOffset < RAW_PIXELS_PER_BYTE; pixelOffset++) {
+      const rgbaIndex = (pixelIndex + pixelOffset) * 4;
+      const colorValue =
+        rgbaIndex < png.data.length ? rgbTo2BitGrayscale(png.data, rgbaIndex) : 3;
+
+      packedByte |= colorValue << (6 - pixelOffset * 2);
+    }
+
+    outputBytes[pixelIndex / RAW_PIXELS_PER_BYTE] = packedByte;
+  }
+
+  return outputBytes;
+}
+
+function rgbTo2BitGrayscale(rgba: Uint8Array | Buffer, rgbaIndex: number): number {
+  const alpha = rgba[rgbaIndex + 3] / 255;
+  const r = rgba[rgbaIndex] * alpha + 255 * (1 - alpha);
+  const g = rgba[rgbaIndex + 1] * alpha + 255 * (1 - alpha);
+  const b = rgba[rgbaIndex + 2] * alpha + 255 * (1 - alpha);
+  const grayscale = 0.299 * r + 0.587 * g + 0.114 * b;
+
+  if (grayscale < 64) {
+    return 0;
+  }
+
+  if (grayscale < 128) {
+    return 1;
+  }
+
+  if (grayscale < 192) {
+    return 2;
+  }
+
+  return 3;
 }
 
 function toImageDataLike(png: PNG): ImageDataLike {
