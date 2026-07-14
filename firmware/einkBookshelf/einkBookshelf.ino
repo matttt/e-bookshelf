@@ -2,6 +2,8 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <Wire.h>
+#include <driver/rtc_io.h>
 #include <esp_sleep.h>
 #include <time.h>
 
@@ -29,6 +31,13 @@
 #define BOOKSHELF_SERVER_URL "http://192.168.10.123:3000"
 #endif
 
+// Connect a normally-open push button between this pin and GND. GPIO 2 is an
+// unused RTC-capable pin on the ESP32-S3, so it can wake the chip from deep
+// sleep. Override MANUAL_REFRESH_PIN with a build define if your wiring differs.
+#ifndef MANUAL_REFRESH_PIN
+#define MANUAL_REFRESH_PIN 2
+#endif
+
 namespace {
 
 constexpr char HASH_PATH[] = "/recently-read.hash";
@@ -46,8 +55,13 @@ constexpr uint32_t WIFI_TIMEOUT_MS = 20000;
 constexpr uint32_t HTTP_TIMEOUT_MS = 20000;
 constexpr uint32_t DOWNLOAD_STALL_TIMEOUT_MS = 20000;
 constexpr uint32_t NTP_TIMEOUT_MS = 15000;
+constexpr uint32_t MAINTENANCE_HOLD_MS = 3000;
+constexpr uint32_t MAINTENANCE_WINDOW_MS = 5UL * 60UL * 1000UL;
+constexpr uint32_t BUTTON_RELEASE_TIMEOUT_MS = 5000;
 constexpr uint64_t THREE_DAYS_SECONDS = 3ULL * 24ULL * 60ULL * 60ULL;
 constexpr int REFRESH_HOUR = 18;
+constexpr gpio_num_t MANUAL_REFRESH_GPIO =
+    static_cast<gpio_num_t>(MANUAL_REFRESH_PIN);
 
 RTC_DATA_ATTR uint32_t rtcStateMagic = 0;
 RTC_DATA_ATTR char lastGridHash[HASH_BUFFER_SIZE] = {};
@@ -68,6 +82,63 @@ void initializeRtcState() {
 
   memset(lastGridHash, 0, sizeof(lastGridHash));
   rtcStateMagic = RTC_STATE_MAGIC;
+}
+
+void initializeManualRefreshButton() {
+  // ext0 leaves the wake pin configured as RTC IO. Return it to normal GPIO so
+  // digitalRead() and the Arduino pull-up work after a button wake.
+  rtc_gpio_deinit(MANUAL_REFRESH_GPIO);
+  pinMode(MANUAL_REFRESH_PIN, INPUT_PULLUP);
+
+  switch (esp_sleep_get_wakeup_cause()) {
+    case ESP_SLEEP_WAKEUP_EXT0:
+      Serial.println("Wake reason: manual refresh button");
+      break;
+    case ESP_SLEEP_WAKEUP_TIMER:
+      Serial.println("Wake reason: scheduled refresh timer");
+      break;
+    default:
+      Serial.println("Wake reason: power-on or reset");
+      break;
+  }
+}
+
+bool maintenanceModeRequested() {
+  if (digitalRead(MANUAL_REFRESH_PIN) != LOW) {
+    return false;
+  }
+
+  Serial.println("Keep holding the refresh button to enter USB maintenance mode");
+  const uint32_t holdStartedAt = millis();
+  while (digitalRead(MANUAL_REFRESH_PIN) == LOW) {
+    if (millis() - holdStartedAt >= MAINTENANCE_HOLD_MS) {
+      return true;
+    }
+    delay(10);
+  }
+
+  return false;
+}
+
+void runUsbMaintenanceWindow() {
+  Serial.println(
+      "USB maintenance mode active for five minutes; start the firmware upload now");
+  Serial.flush();
+
+  const uint32_t maintenanceStartedAt = millis();
+  uint32_t nextStatusAt = 60UL * 1000UL;
+  while (millis() - maintenanceStartedAt < MAINTENANCE_WINDOW_MS) {
+    const uint32_t elapsed = millis() - maintenanceStartedAt;
+    if (elapsed >= nextStatusAt) {
+      const uint32_t remainingSeconds =
+          (MAINTENANCE_WINDOW_MS - elapsed + 999) / 1000;
+      Serial.printf("USB maintenance mode: %u seconds remaining\n", remainingSeconds);
+      nextStatusAt += 60UL * 1000UL;
+    }
+    delay(100);
+  }
+
+  Serial.println("USB maintenance window ended; resuming the normal refresh check");
 }
 
 bool connectToWifi() {
@@ -292,11 +363,43 @@ uint64_t secondsUntilNextRefresh(bool clockIsSynced) {
   return static_cast<uint64_t>(nextRefreshEpoch - now);
 }
 
+bool enableManualRefreshWakeup() {
+  // ext0 is level-triggered. Let a normal button press finish before sleeping,
+  // otherwise the still-low pin would wake the chip immediately in a loop.
+  const uint32_t releaseStartedAt = millis();
+  while (digitalRead(MANUAL_REFRESH_PIN) == LOW &&
+         millis() - releaseStartedAt < BUTTON_RELEASE_TIMEOUT_MS) {
+    delay(10);
+  }
+
+  if (digitalRead(MANUAL_REFRESH_PIN) == LOW) {
+    Serial.println(
+        "Manual refresh button is still held low; disabling button wake for this sleep");
+    return false;
+  }
+
+  rtc_gpio_init(MANUAL_REFRESH_GPIO);
+  rtc_gpio_set_direction(MANUAL_REFRESH_GPIO, RTC_GPIO_MODE_INPUT_ONLY);
+  rtc_gpio_pullup_en(MANUAL_REFRESH_GPIO);
+  rtc_gpio_pulldown_dis(MANUAL_REFRESH_GPIO);
+
+  const esp_err_t result = esp_sleep_enable_ext0_wakeup(MANUAL_REFRESH_GPIO, 0);
+  if (result != ESP_OK) {
+    Serial.printf("Could not enable manual refresh wakeup: %d\n", result);
+    rtc_gpio_deinit(MANUAL_REFRESH_GPIO);
+    return false;
+  }
+
+  Serial.printf("Manual refresh wake enabled on GPIO %d\n", MANUAL_REFRESH_PIN);
+  return true;
+}
+
 [[noreturn]] void sleepUntilNextRefresh(bool clockIsSynced) {
   const uint64_t sleepSeconds = secondsUntilNextRefresh(clockIsSynced);
   Serial.printf("Deep sleeping for %llu seconds\n", sleepSeconds);
-  Serial.flush();
   esp_sleep_enable_timer_wakeup(sleepSeconds * 1000000ULL);
+  enableManualRefreshWakeup();
+  Serial.flush();
   esp_deep_sleep_start();
   while (true) {
   }
@@ -308,6 +411,10 @@ void setup() {
   Serial.begin(115200);
   delay(250);
   initializeRtcState();
+  initializeManualRefreshButton();
+  if (maintenanceModeRequested()) {
+    runUsbMaintenanceWindow();
+  }
 
   bool clockIsSynced = false;
   if (!connectToWifi()) {
