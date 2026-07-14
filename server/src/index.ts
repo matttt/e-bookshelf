@@ -1,25 +1,31 @@
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { PNG } from "pngjs";
 import puppeteer, { type Browser } from "puppeteer";
 
 const VIEWPORT_WIDTH = 480;
 const VIEWPORT_HEIGHT = 1360;
+const EINK_WIDTH = 1360;
+const EINK_HEIGHT = 480;
 const GRID_COLUMNS = 3;
 const GRID_ROWS = 6;
 const GRID_SIZE = GRID_COLUMNS * GRID_ROWS;
 const RAW_PIXELS_PER_BYTE = 4;
 const DEFAULT_PORT = 3000;
+const EINK_ROTATION = parseEinkRotation(Bun.env.EINK_ROTATION);
 const HARDCOVER_GRAPHQL_ENDPOINT =
   Bun.env.HARDCOVER_GRAPHQL_ENDPOINT ?? "https://api.hardcover.app/v1/graphql";
 const require = createRequire(import.meta.url);
 const RgbQuant = require("rgbquant") as RgbQuantConstructor;
 const DITHER_PALETTE = [
-  [255,255,255], // "#ffffff", 
-  [0,0,0],       // "#000000",
-  [117,33,20],   // "#752114",
-  [238,183,65],  // "#eeb741",
+  [255, 255, 255], // white
+  [0, 0, 0], // black
+  [117, 33, 20], // red
+  [238, 183, 65], // yellow
 ];
+// Palette indexes above mapped to the Waveshare controller's 2-bit color codes.
+const EINK_COLOR_BY_PALETTE_INDEX = [1, 0, 3, 2];
 
 const READ_BOOKS_QUERY = /* GraphQL */ `
   query ReadBooksByDate {
@@ -114,8 +120,16 @@ type HardcoverResponse = {
 type Cover = {
   title: string;
   imageUrl: string;
-  dataUrl: string;
+  dataUrl?: string;
 };
+
+type GridBook = {
+  bookId: number;
+  title: string;
+  imageUrl: string;
+};
+
+export type EinkRotation = "clockwise" | "counterclockwise";
 
 type RgbQuantOptions = {
   colors?: number;
@@ -144,9 +158,10 @@ type ImageDataLike = {
   [Symbol.toStringTag]: "ImageData";
 };
 
-Bun.serve({
-  port: Number(Bun.env.PORT ?? DEFAULT_PORT),
-  async fetch(request) {
+if (import.meta.main) {
+  Bun.serve({
+    port: Number(Bun.env.PORT ?? DEFAULT_PORT),
+    async fetch(request) {
     const url = new URL(request.url);
 
     if (request.method !== "GET") {
@@ -178,8 +193,28 @@ Bun.serve({
       }
     }
 
+    if (url.pathname === "/recently-read.hash") {
+      try {
+        const hash = await generateRecentlyReadHash();
+
+        return new Response(`${hash}\n`, {
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
+      } catch (error) {
+        console.error(error);
+        return new Response(toErrorMessage(error), {
+          status: 500,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
+    }
+
     if (url.pathname === "/recently-read.raw") {
       try {
+        console.log('Fetch on recently-read.raw on ' + new Date().toISOString());
         const rawBitmap = await generateRecentlyReadRawBitmap();
         const rawBitmapBody = new ArrayBuffer(rawBitmap.byteLength);
         new Uint8Array(rawBitmapBody).set(rawBitmap);
@@ -189,8 +224,11 @@ Bun.serve({
             "Content-Type": "application/octet-stream",
             "Cache-Control": "no-store",
             "Content-Length": String(rawBitmap.byteLength),
-            "X-Image-Width": String(VIEWPORT_WIDTH),
-            "X-Image-Height": String(VIEWPORT_HEIGHT),
+            "X-Image-Width": String(EINK_WIDTH),
+            "X-Image-Height": String(EINK_HEIGHT),
+            "X-Source-Image-Width": String(VIEWPORT_WIDTH),
+            "X-Source-Image-Height": String(VIEWPORT_HEIGHT),
+            "X-Image-Rotation": EINK_ROTATION,
             "X-Bits-Per-Pixel": "2",
             "X-Pixels-Per-Byte": String(RAW_PIXELS_PER_BYTE),
           },
@@ -205,16 +243,17 @@ Bun.serve({
     }
 
     return new Response("Not found", { status: 404 });
-  },
-});
+    },
+  });
 
-console.log(
-  `e-bookshelf server listening on http://localhost:${Bun.env.PORT ?? DEFAULT_PORT}`,
-);
+  console.log(
+    `e-bookshelf server listening on http://localhost:${Bun.env.PORT ?? DEFAULT_PORT}`,
+  );
+}
 
 async function generateRecentlyReadImage(): Promise<Buffer> {
   const books = await fetchRecentlyReadBooks();
-  const covers = await fetchCoverImages(books);
+  const covers = await fetchCoverImages(selectGridBooks(books));
   const screenshot = await screenshotBookshelf(covers);
 
   return ditherScreenshot(screenshot);
@@ -222,11 +261,22 @@ async function generateRecentlyReadImage(): Promise<Buffer> {
 
 async function generateRecentlyReadRawBitmap(): Promise<Uint8Array> {
   const books = await fetchRecentlyReadBooks();
-  const covers = await fetchCoverImages(books);
+  const covers = await fetchCoverImages(selectGridBooks(books));
   const screenshot = await screenshotBookshelf(covers);
   const dithered = ditherScreenshotData(screenshot);
 
-  return pack4ColorEinkBitmap(dithered);
+  return pack4ColorEinkBitmap(dithered, EINK_ROTATION);
+}
+
+async function generateRecentlyReadHash(): Promise<string> {
+  const books = await fetchRecentlyReadBooks();
+  const bookIds = selectGridBooks(books).map((book) => book.bookId);
+
+  return hashBookIds(bookIds);
+}
+
+export function hashBookIds(bookIds: number[]): string {
+  return createHash("sha256").update(JSON.stringify(bookIds)).digest("hex");
 }
 
 async function fetchRecentlyReadBooks(): Promise<HardcoverUserBook[]> {
@@ -292,32 +342,47 @@ function mostRecentReadAt(book: HardcoverUserBook): number {
   return timestamps.length ? Math.max(...timestamps) : Number.NEGATIVE_INFINITY;
 }
 
-async function fetchCoverImages(books: HardcoverUserBook[]): Promise<Cover[]> {
-  const coverCandidates = books
-    .map((book) => ({
-      title: book.edition?.title ?? book.book?.title ?? "Untitled",
-      imageUrl: book.edition?.image?.url ?? undefined,
-    }))
-    .filter((cover): cover is { title: string; imageUrl: string } =>
-      Boolean(cover.imageUrl),
-    );
+function selectGridBooks(books: HardcoverUserBook[]): GridBook[] {
+  return books
+    .flatMap((book): GridBook[] => {
+      const bookId = book.book?.id;
+      const imageUrl = book.edition?.image?.url;
 
-  const covers = await Promise.all(
-    coverCandidates.map(async (cover) => {
+      if (bookId === undefined || !imageUrl) {
+        return [];
+      }
+
+      return [
+        {
+          bookId,
+          title: book.edition?.title ?? book.book?.title ?? "Untitled",
+          imageUrl,
+        },
+      ];
+    })
+    .slice(0, GRID_SIZE);
+}
+
+async function fetchCoverImages(books: GridBook[]): Promise<Cover[]> {
+  return Promise.all(
+    books.map(async (book) => {
       try {
-        const dataUrl = await fetchImageAsDataUrl(cover.imageUrl);
+        const dataUrl = await fetchImageAsDataUrl(book.imageUrl);
         return {
-          ...cover,
+          title: book.title,
+          imageUrl: book.imageUrl,
           dataUrl,
         };
       } catch (error) {
-        console.warn(`Skipping cover image ${cover.imageUrl}: ${toErrorMessage(error)}`);
-        return undefined;
+        console.warn(`Skipping cover image ${book.imageUrl}: ${toErrorMessage(error)}`);
+        // Preserve the cell so the grid and its ID hash describe the same books.
+        return {
+          title: book.title,
+          imageUrl: book.imageUrl,
+        };
       }
     }),
   );
-
-  return covers.filter((cover): cover is Cover => Boolean(cover)).slice(0, GRID_SIZE);
 }
 
 async function fetchImageAsDataUrl(imageUrl: string): Promise<string> {
@@ -396,47 +461,62 @@ function ditherScreenshotData(screenshot: Buffer): PNG {
   return png;
 }
 
-function pack4ColorEinkBitmap(png: PNG): Uint8Array {
-  const totalPixels = png.width * png.height;
-  const outputBytes = new Uint8Array(Math.ceil(totalPixels / RAW_PIXELS_PER_BYTE));
+export function pack4ColorEinkBitmap(
+  png: PNG,
+  rotation: EinkRotation,
+): Uint8Array {
+  if (png.width !== VIEWPORT_WIDTH || png.height !== VIEWPORT_HEIGHT) {
+    throw new Error(
+      `Expected a ${VIEWPORT_WIDTH}x${VIEWPORT_HEIGHT} image, got ${png.width}x${png.height}`,
+    );
+  }
 
-  for (let pixelIndex = 0; pixelIndex < totalPixels; pixelIndex += RAW_PIXELS_PER_BYTE) {
-    let packedByte = 0;
+  const bytesPerRow = Math.ceil(EINK_WIDTH / RAW_PIXELS_PER_BYTE);
+  const outputBytes = new Uint8Array(bytesPerRow * EINK_HEIGHT);
 
-    for (let pixelOffset = 0; pixelOffset < RAW_PIXELS_PER_BYTE; pixelOffset++) {
-      const rgbaIndex = (pixelIndex + pixelOffset) * 4;
-      const colorValue =
-        rgbaIndex < png.data.length ? rgbTo2BitGrayscale(png.data, rgbaIndex) : 3;
+  for (let einkY = 0; einkY < EINK_HEIGHT; einkY++) {
+    for (let byteX = 0; byteX < bytesPerRow; byteX++) {
+      let packedByte = 0;
 
-      packedByte |= colorValue << (6 - pixelOffset * 2);
+      for (let pixelOffset = 0; pixelOffset < RAW_PIXELS_PER_BYTE; pixelOffset++) {
+        const einkX = byteX * RAW_PIXELS_PER_BYTE + pixelOffset;
+        const sourceX =
+          rotation === "clockwise" ? einkY : VIEWPORT_WIDTH - 1 - einkY;
+        const sourceY =
+          rotation === "clockwise" ? VIEWPORT_HEIGHT - 1 - einkX : einkX;
+        const rgbaIndex = (sourceY * png.width + sourceX) * 4;
+        const colorValue = rgbaToEinkColor(png.data, rgbaIndex);
+
+        packedByte |= colorValue << (6 - pixelOffset * 2);
+      }
+
+      outputBytes[einkY * bytesPerRow + byteX] = packedByte;
     }
-
-    outputBytes[pixelIndex / RAW_PIXELS_PER_BYTE] = packedByte;
   }
 
   return outputBytes;
 }
 
-function rgbTo2BitGrayscale(rgba: Uint8Array | Buffer, rgbaIndex: number): number {
+function rgbaToEinkColor(rgba: Uint8Array | Buffer, rgbaIndex: number): number {
   const alpha = rgba[rgbaIndex + 3] / 255;
   const r = rgba[rgbaIndex] * alpha + 255 * (1 - alpha);
   const g = rgba[rgbaIndex + 1] * alpha + 255 * (1 - alpha);
   const b = rgba[rgbaIndex + 2] * alpha + 255 * (1 - alpha);
-  const grayscale = 0.299 * r + 0.587 * g + 0.114 * b;
+  let nearestPaletteIndex = 0;
+  let nearestDistance = Number.POSITIVE_INFINITY;
 
-  if (grayscale < 64) {
-    return 0;
+  for (let paletteIndex = 0; paletteIndex < DITHER_PALETTE.length; paletteIndex++) {
+    const [paletteR, paletteG, paletteB] = DITHER_PALETTE[paletteIndex];
+    const distance =
+      (r - paletteR) ** 2 + (g - paletteG) ** 2 + (b - paletteB) ** 2;
+
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      nearestPaletteIndex = paletteIndex;
+    }
   }
 
-  if (grayscale < 128) {
-    return 1;
-  }
-
-  if (grayscale < 192) {
-    return 2;
-  }
-
-  return 3;
+  return EINK_COLOR_BY_PALETTE_INDEX[nearestPaletteIndex];
 }
 
 function toImageDataLike(png: PNG): ImageDataLike {
@@ -452,7 +532,7 @@ function renderBookshelfHtml(covers: Cover[]): string {
   const cells = Array.from({ length: GRID_SIZE }, (_, index) => {
     const cover = covers[index];
 
-    if (!cover) {
+    if (!cover?.dataUrl) {
       return '<div class="cell" aria-hidden="true"></div>';
     }
 
@@ -526,6 +606,20 @@ async function getBrowser(): Promise<Browser> {
 function formatBearerToken(token: string): string {
   const trimmed = token.trim();
   return trimmed.toLowerCase().startsWith("bearer ") ? trimmed : `Bearer ${trimmed}`;
+}
+
+function parseEinkRotation(value: string | undefined): EinkRotation {
+  if (!value || value === "clockwise") {
+    return "clockwise";
+  }
+
+  if (value === "counterclockwise") {
+    return value;
+  }
+
+  throw new Error(
+    `Invalid EINK_ROTATION ${JSON.stringify(value)}; expected clockwise or counterclockwise`,
+  );
 }
 
 function inferImageContentType(imageUrl: string): string {

@@ -1,0 +1,11 @@
+services:
+  e-bookshelf:
+    image: ${E_BOOKSHELF_IMAGE:-e-bookshelf-server:local}
+    build:
+      context: .
+    env_file:
+      - .env
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+    shm_size: "256mb"
