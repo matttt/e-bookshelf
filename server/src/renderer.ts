@@ -664,7 +664,7 @@ export function renderBookshelfHtml(covers: BookshelfCovers): string {
         <main class="bookshelf">
           <h1 class="section-title">Currently Reading</h1>
           <div class="featured">${featured}</div>
-          <h2 class="section-title">Recently Read</h2>
+          <h2 class="section-title">Recently Finished</h2>
           <div class="recent-grid">${cells}</div>
         </main>
       </body>

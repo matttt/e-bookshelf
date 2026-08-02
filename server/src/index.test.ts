@@ -228,7 +228,7 @@ describe("recently-read e-ink data", () => {
     });
 
     expect(html).toContain("Currently Reading");
-    expect(html).toContain("Recently Read");
+    expect(html).toContain("Recently Finished");
     expect(html).toContain("Recent Recap");
     expect(html).not.toContain(">Summary<");
     expect(html).not.toContain("Fun Fact");
