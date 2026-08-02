@@ -7,9 +7,11 @@
     "dev": "bun --watch src/index.ts",
     "start": "bun src/index.ts",
     "check": "bunx tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "deploy": "bun run check && bun test && docker buildx build --platform linux/amd64 --tag ghcr.io/matttt/e-bookshelf:latest --push . && ssh mateo-bee.local 'cd /opt/docker && docker-compose pull eink-bookshelf && docker-compose up -d --no-deps --wait eink-bookshelf && curl --fail --silent --show-error http://127.0.0.1:3465/healthz >/dev/null'"
   },
   "dependencies": {
+    "extract-zip": "2.0.1",
     "pngjs": "^7.0.0",
     "puppeteer": "^24.9.0",
     "rgbquant": "github:alexharris/RgbQuant.js#transparency"

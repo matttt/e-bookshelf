@@ -1,9 +1,11 @@
 {
   "lockfileVersion": 1,
+  "configVersion": 0,
   "workspaces": {
     "": {
       "name": "e-bookshelf-server",
       "dependencies": {
+        "extract-zip": "2.0.1",
         "pngjs": "^7.0.0",
         "puppeteer": "^24.9.0",
         "rgbquant": "github:alexharris/RgbQuant.js#transparency",

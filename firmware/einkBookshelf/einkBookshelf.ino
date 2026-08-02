@@ -5,7 +5,6 @@
 #include <Wire.h>
 #include <driver/rtc_io.h>
 #include <esp_sleep.h>
-#include <time.h>
 
 #include "../ESP32-S3/DEV_Config.h"
 #include "../ESP32-S3/EPD_10in85g.h"
@@ -28,7 +27,7 @@
 #endif
 
 #ifndef BOOKSHELF_SERVER_URL
-#define BOOKSHELF_SERVER_URL "http://192.168.10.123:3000"
+#define BOOKSHELF_SERVER_URL "http://192.168.10.23:3465"
 #endif
 
 // Connect a normally-open push button between this pin and GND. GPIO 2 is an
@@ -42,29 +41,42 @@ namespace {
 
 constexpr char HASH_PATH[] = "/recently-read.hash";
 constexpr char RAW_IMAGE_PATH[] = "/recently-read.raw";
-constexpr char PACIFIC_TZ[] = "PST8PDT,M3.2.0/2,M11.1.0/2";
-constexpr char PRIMARY_NTP_SERVER[] = "pool.ntp.org";
-constexpr char SECONDARY_NTP_SERVER[] = "time.nist.gov";
 
 constexpr size_t HASH_HEX_LENGTH = 64;
 constexpr size_t HASH_BUFFER_SIZE = HASH_HEX_LENGTH + 1;
 constexpr size_t RAW_IMAGE_BYTES =
     (EPD_10in85g_WIDTH * 2 * EPD_10in85g_HEIGHT) / 4;
-constexpr uint32_t RTC_STATE_MAGIC = 0x45424B31;  // "EBK1"
+constexpr uint32_t RTC_STATE_MAGIC = 0x45424B32;  // "EBK2"
+constexpr uint32_t WIFI_CACHE_MAGIC = 0x57494649;  // "WIFI"
+constexpr uint32_t WIFI_FAST_TIMEOUT_MS = 1500;
 constexpr uint32_t WIFI_TIMEOUT_MS = 20000;
-constexpr uint32_t HTTP_TIMEOUT_MS = 20000;
+constexpr uint32_t HTTP_CONNECT_TIMEOUT_MS = 20000;
+constexpr uint16_t HASH_RESPONSE_TIMEOUT_MS = 30000;
+constexpr uint16_t RAW_RESPONSE_TIMEOUT_MS = 60000;
 constexpr uint32_t DOWNLOAD_STALL_TIMEOUT_MS = 20000;
-constexpr uint32_t NTP_TIMEOUT_MS = 15000;
 constexpr uint32_t MAINTENANCE_HOLD_MS = 3000;
 constexpr uint32_t MAINTENANCE_WINDOW_MS = 5UL * 60UL * 1000UL;
 constexpr uint32_t BUTTON_RELEASE_TIMEOUT_MS = 5000;
-constexpr uint64_t THREE_DAYS_SECONDS = 3ULL * 24ULL * 60ULL * 60ULL;
-constexpr int REFRESH_HOUR = 18;
+constexpr uint64_t POLL_INTERVAL_SECONDS = 60ULL * 60ULL;
 constexpr gpio_num_t MANUAL_REFRESH_GPIO =
     static_cast<gpio_num_t>(MANUAL_REFRESH_PIN);
 
+struct WifiConnectionCache {
+  // The last DHCP lease is reused as a static route on deep-sleep wakes. A
+  // router-side reservation for this device keeps that address conflict-free.
+  uint32_t magic;
+  uint32_t localIp;
+  uint32_t gateway;
+  uint32_t subnet;
+  uint32_t dns1;
+  uint32_t dns2;
+  uint8_t bssid[6];
+  uint8_t channel;
+};
+
 RTC_DATA_ATTR uint32_t rtcStateMagic = 0;
 RTC_DATA_ATTR char lastGridHash[HASH_BUFFER_SIZE] = {};
+RTC_DATA_ATTR WifiConnectionCache wifiConnectionCache = {};
 
 String endpointUrl(const char *path) {
   String url(BOOKSHELF_SERVER_URL);
@@ -81,6 +93,7 @@ void initializeRtcState() {
   }
 
   memset(lastGridHash, 0, sizeof(lastGridHash));
+  memset(&wifiConnectionCache, 0, sizeof(wifiConnectionCache));
   rtcStateMagic = RTC_STATE_MAGIC;
 }
 
@@ -141,46 +154,137 @@ void runUsbMaintenanceWindow() {
   Serial.println("USB maintenance window ended; resuming the normal refresh check");
 }
 
+bool hasUsableWifiCache() {
+  if (wifiConnectionCache.magic != WIFI_CACHE_MAGIC ||
+      wifiConnectionCache.channel < 1 || wifiConnectionCache.channel > 14 ||
+      wifiConnectionCache.localIp == 0 || wifiConnectionCache.gateway == 0 ||
+      wifiConnectionCache.subnet == 0) {
+    return false;
+  }
+
+  bool hasNonzeroBssidByte = false;
+  bool hasNonBroadcastBssidByte = false;
+  for (const uint8_t byte : wifiConnectionCache.bssid) {
+    hasNonzeroBssidByte |= byte != 0;
+    hasNonBroadcastBssidByte |= byte != 0xFF;
+  }
+  return hasNonzeroBssidByte && hasNonBroadcastBssidByte;
+}
+
+bool waitForWifiConnection(uint32_t timeoutMs) {
+  const uint32_t startedAt = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - startedAt < timeoutMs) {
+    delay(25);
+  }
+  return WiFi.status() == WL_CONNECTED;
+}
+
+void cacheCurrentWifiConnection() {
+  WifiConnectionCache updatedCache = {};
+  if (WiFi.BSSID(updatedCache.bssid) == nullptr) {
+    Serial.println("Could not read the connected AP BSSID; Wi-Fi cache not updated");
+    wifiConnectionCache.magic = 0;
+    return;
+  }
+
+  updatedCache.channel = static_cast<uint8_t>(WiFi.channel());
+  updatedCache.localIp = static_cast<uint32_t>(WiFi.localIP());
+  updatedCache.gateway = static_cast<uint32_t>(WiFi.gatewayIP());
+  updatedCache.subnet = static_cast<uint32_t>(WiFi.subnetMask());
+  updatedCache.dns1 = static_cast<uint32_t>(WiFi.dnsIP(0));
+  updatedCache.dns2 = static_cast<uint32_t>(WiFi.dnsIP(1));
+  updatedCache.magic = WIFI_CACHE_MAGIC;
+
+  wifiConnectionCache = updatedCache;
+  Serial.printf(
+      "Cached Wi-Fi channel %u and BSSID %02X:%02X:%02X:%02X:%02X:%02X\n",
+      wifiConnectionCache.channel,
+      wifiConnectionCache.bssid[0],
+      wifiConnectionCache.bssid[1],
+      wifiConnectionCache.bssid[2],
+      wifiConnectionCache.bssid[3],
+      wifiConnectionCache.bssid[4],
+      wifiConnectionCache.bssid[5]);
+}
+
 bool connectToWifi() {
   if (strcmp(WIFI_SSID, "YOUR_WIFI_SSID") == 0) {
     Serial.println("Wi-Fi is not configured; set WIFI_SSID in secrets.h");
     return false;
   }
 
+  const uint32_t wifiStartedAt = millis();
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
+
+  if (hasUsableWifiCache()) {
+    Serial.printf(
+        "Trying cached Wi-Fi channel %u and BSSID %02X:%02X:%02X:%02X:%02X:%02X\n",
+        wifiConnectionCache.channel,
+        wifiConnectionCache.bssid[0],
+        wifiConnectionCache.bssid[1],
+        wifiConnectionCache.bssid[2],
+        wifiConnectionCache.bssid[3],
+        wifiConnectionCache.bssid[4],
+        wifiConnectionCache.bssid[5]);
+
+    const bool staticIpConfigured = WiFi.config(
+        IPAddress(wifiConnectionCache.localIp),
+        IPAddress(wifiConnectionCache.gateway),
+        IPAddress(wifiConnectionCache.subnet),
+        IPAddress(wifiConnectionCache.dns1),
+        IPAddress(wifiConnectionCache.dns2));
+    if (staticIpConfigured) {
+      WiFi.begin(
+          WIFI_SSID,
+          WIFI_PASSWORD,
+          wifiConnectionCache.channel,
+          wifiConnectionCache.bssid);
+      if (waitForWifiConnection(WIFI_FAST_TIMEOUT_MS)) {
+        Serial.printf(
+            "Wi-Fi fast path connected in %u ms, IP: %s\n",
+            millis() - wifiStartedAt,
+            WiFi.localIP().toString().c_str());
+        cacheCurrentWifiConnection();
+        return true;
+      }
+      Serial.printf(
+          "Wi-Fi fast path timed out after %u ms; retrying with scan and DHCP\n",
+          millis() - wifiStartedAt);
+    } else {
+      Serial.println("Cached static IP configuration failed; retrying with scan and DHCP");
+    }
+
+    // The AP or network may have changed. Clear the cached route before falling
+    // back to a normal unconstrained join and a fresh DHCP lease.
+    wifiConnectionCache.magic = 0;
+    WiFi.disconnect(false, false);
+    delay(50);
+  } else {
+    Serial.println("No usable Wi-Fi cache; connecting with scan and DHCP");
+  }
+
+  if (!WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE)) {
+    Serial.println("Could not enable DHCP");
+    return false;
+  }
+
+  const uint32_t dhcpStartedAt = millis();
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-  Serial.printf("Connecting to Wi-Fi %s", WIFI_SSID);
-  const uint32_t startedAt = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startedAt < WIFI_TIMEOUT_MS) {
-    delay(250);
-    Serial.print('.');
-  }
-  Serial.println();
-
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Wi-Fi connection timed out");
+  if (!waitForWifiConnection(WIFI_TIMEOUT_MS)) {
+    Serial.printf(
+        "Wi-Fi scan/DHCP connection timed out after %u ms (%u ms total)\n",
+        millis() - dhcpStartedAt,
+        millis() - wifiStartedAt);
     return false;
   }
 
-  Serial.print("Wi-Fi connected, IP: ");
-  Serial.println(WiFi.localIP());
-  return true;
-}
-
-bool syncPacificTime() {
-  configTzTime(PACIFIC_TZ, PRIMARY_NTP_SERVER, SECONDARY_NTP_SERVER);
-
-  struct tm localTime = {};
-  if (!getLocalTime(&localTime, NTP_TIMEOUT_MS)) {
-    Serial.println("NTP sync timed out; using a relative three-day sleep");
-    return false;
-  }
-
-  char formattedTime[40] = {};
-  strftime(formattedTime, sizeof(formattedTime), "%Y-%m-%d %H:%M:%S %Z", &localTime);
-  Serial.printf("NTP time: %s\n", formattedTime);
+  Serial.printf(
+      "Wi-Fi scan/DHCP connected in %u ms (%u ms total), IP: %s\n",
+      millis() - dhcpStartedAt,
+      millis() - wifiStartedAt,
+      WiFi.localIP().toString().c_str());
+  cacheCurrentWifiConnection();
   return true;
 }
 
@@ -226,8 +330,8 @@ bool fetchGridHash(char output[HASH_BUFFER_SIZE]) {
   configureHttpClient(url, plainClient, secureClient, client);
 
   HTTPClient http;
-  http.setConnectTimeout(HTTP_TIMEOUT_MS);
-  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
+  http.setTimeout(HASH_RESPONSE_TIMEOUT_MS);
   if (!http.begin(*client, url)) {
     Serial.println("Could not initialize the hash request");
     return false;
@@ -261,8 +365,8 @@ bool downloadRawImage(uint8_t *image, size_t imageSize) {
   configureHttpClient(url, plainClient, secureClient, client);
 
   HTTPClient http;
-  http.setConnectTimeout(HTTP_TIMEOUT_MS);
-  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
+  http.setTimeout(RAW_RESPONSE_TIMEOUT_MS);
   if (!http.begin(*client, url)) {
     Serial.println("Could not initialize the raw image request");
     return false;
@@ -338,31 +442,6 @@ bool renderImage(const uint8_t *image) {
   return true;
 }
 
-uint64_t secondsUntilNextRefresh(bool clockIsSynced) {
-  if (!clockIsSynced) {
-    return THREE_DAYS_SECONDS;
-  }
-
-  const time_t now = time(nullptr);
-  struct tm nextRefresh = {};
-  localtime_r(&now, &nextRefresh);
-  nextRefresh.tm_mday += 3;
-  nextRefresh.tm_hour = REFRESH_HOUR;
-  nextRefresh.tm_min = 0;
-  nextRefresh.tm_sec = 0;
-  nextRefresh.tm_isdst = -1;
-
-  const time_t nextRefreshEpoch = mktime(&nextRefresh);
-  if (nextRefreshEpoch <= now) {
-    return THREE_DAYS_SECONDS;
-  }
-
-  char formattedTime[40] = {};
-  strftime(formattedTime, sizeof(formattedTime), "%Y-%m-%d %H:%M:%S %Z", &nextRefresh);
-  Serial.printf("Next check: %s\n", formattedTime);
-  return static_cast<uint64_t>(nextRefreshEpoch - now);
-}
-
 bool enableManualRefreshWakeup() {
   // ext0 is level-triggered. Let a normal button press finish before sleeping,
   // otherwise the still-low pin would wake the chip immediately in a loop.
@@ -394,10 +473,12 @@ bool enableManualRefreshWakeup() {
   return true;
 }
 
-[[noreturn]] void sleepUntilNextRefresh(bool clockIsSynced) {
-  const uint64_t sleepSeconds = secondsUntilNextRefresh(clockIsSynced);
-  Serial.printf("Deep sleeping for %llu seconds\n", sleepSeconds);
-  esp_sleep_enable_timer_wakeup(sleepSeconds * 1000000ULL);
+[[noreturn]] void sleepUntilNextRefresh() {
+  Serial.printf(
+      "Awake for %u ms; deep sleeping for %llu seconds until the next hourly poll\n",
+      millis(),
+      POLL_INTERVAL_SECONDS);
+  esp_sleep_enable_timer_wakeup(POLL_INTERVAL_SECONDS * 1000000ULL);
   enableManualRefreshWakeup();
   Serial.flush();
   esp_deep_sleep_start();
@@ -416,37 +497,34 @@ void setup() {
     runUsbMaintenanceWindow();
   }
 
-  bool clockIsSynced = false;
   if (!connectToWifi()) {
     stopWifi();
-    sleepUntilNextRefresh(false);
+    sleepUntilNextRefresh();
   }
-
-  clockIsSynced = syncPacificTime();
 
   char currentHash[HASH_BUFFER_SIZE] = {};
   if (!fetchGridHash(currentHash)) {
     stopWifi();
-    sleepUntilNextRefresh(clockIsSynced);
+    sleepUntilNextRefresh();
   }
 
   if (strcmp(currentHash, lastGridHash) == 0) {
-    Serial.println("Recently-read grid is unchanged; skipping e-ink refresh");
+    Serial.println("Bookshelf selection is unchanged; skipping e-ink refresh");
     stopWifi();
-    sleepUntilNextRefresh(clockIsSynced);
+    sleepUntilNextRefresh();
   }
 
   uint8_t *image = static_cast<uint8_t *>(ps_malloc(RAW_IMAGE_BYTES));
   if (image == nullptr) {
     Serial.printf("Could not allocate %u bytes of PSRAM for the image\n", RAW_IMAGE_BYTES);
     stopWifi();
-    sleepUntilNextRefresh(clockIsSynced);
+    sleepUntilNextRefresh();
   }
 
   if (!downloadRawImage(image, RAW_IMAGE_BYTES)) {
     free(image);
     stopWifi();
-    sleepUntilNextRefresh(clockIsSynced);
+    sleepUntilNextRefresh();
   }
 
   stopWifi();
@@ -455,7 +533,7 @@ void setup() {
   }
   free(image);
 
-  sleepUntilNextRefresh(clockIsSynced);
+  sleepUntilNextRefresh();
 }
 
 void loop() {

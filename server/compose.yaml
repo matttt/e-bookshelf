@@ -6,6 +6,11 @@ services:
     env_file:
       - .env
     ports:
-      - "3000:3000"
+      - "3465:3465"
+    volumes:
+      - e-bookshelf-data:/app/data
     restart: unless-stopped
     shm_size: "256mb"
+
+volumes:
+  e-bookshelf-data:

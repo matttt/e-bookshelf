@@ -28,19 +28,20 @@ RUN apt-get update \
 WORKDIR /app
 
 ENV NODE_ENV=production \
-    PORT=3000 \
+    PORT=3465 \
     PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-headless-shell
 
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY --chown=bun:bun package.json bun.lock ./
 COPY --chown=bun:bun src ./src
+RUN mkdir -p /app/data && chown bun:bun /app/data
 
 USER bun
 
-EXPOSE 3000
+EXPOSE 3465
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD ["bun", "-e", "const port = process.env.PORT ?? '3000'; const response = await fetch(`http://127.0.0.1:${port}/healthz`); if (!response.ok) process.exit(1);"]
+  CMD ["bun", "-e", "const port = process.env.PORT ?? '3465'; const response = await fetch(`http://127.0.0.1:${port}/healthz`); if (!response.ok) process.exit(1);"]
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["bun", "run", "start"]
