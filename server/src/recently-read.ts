@@ -20,7 +20,7 @@ import {
   renderBookshelfRawBitmap,
 } from "./renderer";
 
-const RENDER_VERSION = 14;
+const RENDER_VERSION = 15;
 const BOOKSHELF_SNAPSHOT_TTL_MS = 2 * 60 * 1_000;
 
 type BookshelfSnapshot = {

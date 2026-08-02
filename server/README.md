@@ -29,9 +29,10 @@ OPDS catalog, downloads the EPUB into a temporary directory, and calculates a
 text/spine cutoff from the Hardcover percentage. Luna runs an agent loop with
 three local, read-only tools: list readable sections, read a bounded section
 slice, and search the already-read text. Those tools cannot return any text
-beyond the calculated progress boundary. Its roughly 350–380-character,
-present-tense recap restores the concrete people, actions, stakes, and active
-thread needed to resume; for nonfiction it restores the active argument and
+beyond the calculated progress boundary. Its present-tense recap targets
+220–240 characters, never exceeds 250, and restores the concrete people,
+actions, stakes, and active thread needed to resume; for nonfiction it restores
+the active argument and
 examples instead. The temporary EPUB is deleted after each job.
 
 The hash and image endpoints only consume completed background results, so

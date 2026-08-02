@@ -1,0 +1,4 @@
+allowBuilds:
+  puppeteer: false
+
+verifyDepsBeforeRun: false

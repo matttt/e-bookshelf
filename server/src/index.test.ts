@@ -58,7 +58,7 @@ describe("recently-read e-ink data", () => {
     const expected = createHash("sha256")
       .update(
         JSON.stringify({
-          version: 14,
+          version: 15,
           rotation: Bun.env.EINK_ROTATION || "clockwise",
           luna: {
             enabled: Boolean(
@@ -71,7 +71,7 @@ describe("recently-read e-ink data", () => {
             funFact: "Luna couldn’t prepare the story-so-far recap yet.",
             model:
               Bun.env.OPENROUTER_MODEL?.trim() || "openai/gpt-5.6-luna",
-            promptVersion: 6,
+            promptVersion: 7,
             tools: ["bookorbit:epub:progress-gated-agent:v1"],
           },
           currentlyReading: selection.currentlyReading,
@@ -244,6 +244,7 @@ describe("recently-read e-ink data", () => {
     expect(html).toContain("border: 2px solid #ffffff");
     expect(html).toContain("flex: 0 0 auto");
     expect(html).toContain("overflow-wrap: anywhere");
+    expect(html).toContain("font-size: 19px");
     expect(html).toContain("left: -9px");
     expect(html).toContain("grid-template-rows: repeat(4, 1fr)");
     expect(html.match(/class="recent-cell"/g)).toHaveLength(12);

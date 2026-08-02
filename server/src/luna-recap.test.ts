@@ -86,7 +86,7 @@ describe("Luna EPUB recap", () => {
         json_schema: {
           schema: {
             properties: {
-              summary: { maxLength: 400 },
+              summary: { maxLength: 250 },
             },
           },
         },
@@ -103,14 +103,14 @@ describe("Luna EPUB recap", () => {
     const boundedRecap = parseLunaRecap(
       `${"word ".repeat(40)}A complete sentence. ${"later ".repeat(40)}`,
     );
-    expect(boundedRecap.length).toBeLessThanOrEqual(400);
+    expect(boundedRecap.length).toBeLessThanOrEqual(250);
     expect(boundedRecap).toEndWith("…");
 
-    const incompleteAtLimit = `${"Context ".repeat(45)}the direction changes, unfinished phrase`
-      .padEnd(400, "x")
-      .slice(0, 400);
+    const incompleteAtLimit = `${"Context ".repeat(26)}the direction changes, unfinished phrase`
+      .padEnd(250, "x")
+      .slice(0, 250);
     const cleanRecap = parseLunaRecap(incompleteAtLimit);
-    expect(cleanRecap.length).toBeLessThanOrEqual(400);
+    expect(cleanRecap.length).toBeLessThanOrEqual(250);
     expect(cleanRecap).toEndWith("changes…");
   });
 });

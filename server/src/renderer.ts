@@ -13,7 +13,7 @@ const RECENT_GRID_ROWS = 4;
 const RECENT_GRID_SIZE = GRID_COLUMNS * RECENT_GRID_ROWS;
 export const RAW_PIXELS_PER_BYTE = 4;
 export const RECAP_TEXT_FIT_OPTIONS = {
-  maximumFontSizePx: 15,
+  maximumFontSizePx: 19,
   minimumFontSizePx: 10,
   fontSizeStepPx: 0.25,
   layoutTolerancePx: 1,
@@ -745,4 +745,3 @@ function escapeHtml(value: string): string {
 function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
-

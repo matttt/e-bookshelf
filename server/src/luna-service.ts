@@ -25,7 +25,7 @@ export const LUNA_ENABLED = Boolean(
     BOOKORBIT_OPDS_USERNAME &&
     BOOKORBIT_OPDS_PASSWORD,
 );
-export const LUNA_PROMPT_VERSION = 6;
+export const LUNA_PROMPT_VERSION = 7;
 export const LUNA_FALLBACK_RECAP =
   "Luna couldn’t prepare the story-so-far recap yet.";
 export const LUNA_RENDER_TOOLS = [
@@ -37,7 +37,7 @@ const OPENROUTER_CHAT_COMPLETIONS_ENDPOINT =
 const LUNA_FAILURE_CACHE_MS = 10 * 60 * 1_000;
 const LUNA_CACHE_PATH =
   Bun.env.LUNA_CACHE_PATH?.trim() ||
-  join(tmpdir(), "e-bookshelf-luna-recaps-v6.json");
+  join(tmpdir(), "e-bookshelf-luna-recaps-v7.json");
 const OPENROUTER_REQUEST_TIMEOUT_MS = 45_000;
 const BOOKORBIT_REQUEST_TIMEOUT_MS = 30_000;
 const configuredLunaRefreshMinutes = Number(
@@ -220,7 +220,7 @@ async function loadLunaRecapCache(): Promise<void> {
         typeof entry[0] === "string" &&
         /^[a-f\d]{64}$/u.test(entry[0]) &&
         typeof entry[1] === "string" &&
-        entry[1].length <= 480
+        entry[1].length <= 250
       ) {
         resolvedLunaRecaps.set(entry[0], entry[1]);
         lunaRecapCache.set(entry[0], Promise.resolve(entry[1]));
